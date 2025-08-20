@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Tetris — Canvas</title>
+<style>
+  :root{--bg:#0f1220;--panel:#171a2b;--grid:#1f2340;--text:#ebefff}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font:600 14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans JP",sans-serif}
+  .wrap{display:grid;place-items:center;height:100%}
+  canvas{display:block;background:var(--panel);box-shadow:0 10px 40px #0006;border-radius:14px}
+  .hud{position:fixed;inset:auto 12px 12px auto;display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;max-width:min(92vw,520px)}
+  .pill{background:#ffffff12;border:1px solid #ffffff18;border-radius:999px;padding:6px 10px;backdrop-filter:blur(6px)}
+  .help{position:fixed;left:12px;bottom:12px;background:#ffffff10;border:1px solid #ffffff1a;border-radius:10px;padding:8px 10px;max-width:56ch}
+  .help kbd{background:#00000033;border:1px solid #ffffff22;border-radius:6px;padding:0 6px;margin:0 2px}
+</style>
+</head>
+<body>
+<div class="wrap"><canvas id="game"></canvas></div>
+<div class="hud" id="hud">
+  <div class="pill" id="score">Score 0</div>
+  <div class="pill" id="level">Level 1</div>
+  <div class="pill" id="lines">Lines 0</div>
+  <div class="pill" id="state">Playing</div>
+</div>
+<div class="help">
+  操作: <kbd>←</kbd><kbd>→</kbd> 移動 / <kbd>↓</kbd> ソフト / <kbd>↑</kbd><kbd>X</kbd> 右回転 / <kbd>Z</kbd> 左回転 / <kbd>Space</kbd> ハード / <kbd>C</kbd><kbd>Shift</kbd> ホールド / <kbd>P</kbd> 一時停止 / <kbd>R</kbd> リスタート
+</div>
+<script>
+'use strict';
+// ===== Config =====
+const COLS=10, ROWS=20;
+const COLORS={I:"#5ed3ff",J:"#7495ff",L:"#ffad5e",O:"#ffe25e",S:"#60e38a",T:"#c07cff",Z:"#ff6b7e"};
+const BG="#171a2b", GRID="#1f2340", GHOST="#ffffff25";
+const SCORE_TABLE=[0,100,300,500,800];
+const DROP_FOR_LEVEL=l=>Math.max(60, 900 - (l-1)*70); // ms
+// ===== Shapes (4x4 first rotation; others generated) =====
+const SHAPES={
+ I:[["....","XXXX","....","...."]],
+ O:[[".XX.",".XX.","....","...."]],
+ T:[[".X..","XXX.","....","...."]],
+ S:[[".XX.","XX..","....","...."]],
+ Z:[["XX..",".XX.","....","...."]],
+ J:[["X...","XXX.","....","...."]],
+ L:[["..X.","XXX.","....","...."]],
+};
+const ORDER=["I","J","L","O","S","T","Z"];
+// ===== SRS-like kick tables (simplified) =====
+const KICKS={
+ JLSTZ:{
+  "0>1":[[0,0],[-1,0],[-1,1],[0,-2],[-1,-2]],
+  "1>2":[[0,0],[1,0],[1,-1],[0,2],[1,2]],
+  "2>3":[[0,0],[1,0],[1,1],[0,-2],[1,-2]],
+  "3>0":[[0,0],[-1,0],[-1,-1],[0,2],[-1,2]],
+  "1>0":[[0,0],[1,0],[1,-1],[0,2],[1,2]],
+  "2>1":[[0,0],[-1,0],[-1,1],[0,-2],[-1,-2]],
+  "3>2":[[0,0],[-1,0],[-1,-1],[0,2],[-1,2]],
+  "0>3":[[0,0],[1,0],[1,1],[0,-2],[1,-2]],
+ },
+ I:{
+  "0>1":[[0,0],[-2,0],[1,0],[-2,-1],[1,2]],
+  "1>2":[[0,0],[-1,0],[2,0],[-1,2],[2,-1]],
+  "2>3":[[0,0],[2,0],[-1,0],[2,1],[-1,-2]],
+  "3>0":[[0,0],[1,0],[-2,0],[1,-2],[-2,1]],
+  "1>0":[[0,0],[2,0],[-1,0],[2,-1],[-1,2]],
+  "2>1":[[0,0],[1,0],[-2,0],[1,2],[-2,-1]],
+  "3>2":[[0,0],[-2,0],[1,0],[-2,1],[1,-2]],
+  "0>3":[[0,0],[-1,0],[2,0],[-1,-2],[2,1]],
+ }
+};
+// ===== Utilities =====
+function makeMatrix(w,h,fill=0){return Array.from({length:h},()=>Array(w).fill(fill))}
+function clone(o){return JSON.parse(JSON.stringify(o))}
+// ===== Game State =====
+const state={
+ board: makeMatrix(COLS,ROWS,0),
+ queue: [],
+ hold:null, holdUsed:false,
+ piece:null,
+ score:0, lines:0, level:1,
+ dropMs:DROP_FOR_LEVEL(1), acc:0, last:0,
+ playing:true, over:false
+};
+// ===== Canvas & layout =====
+const canvas=document.getElementById('game'); const ctx=canvas.getContext('2d');
+function layout(){
+  const vh=window.innerHeight, vw=window.innerWidth;
+  const cell=Math.floor(Math.min(vh*0.95/ROWS, vw*0.9/ROWS*1));
+  const panel=Math.max(6, Math.floor(COLS*0.6));
+  canvas.height=cell*ROWS;
+  canvas.width=cell*(COLS+panel/2);
+  return {cell, panelCols:panel, pw:cell*COLS, ph:cell*ROWS, sideW:canvas.width - cell*COLS};
+}
+let L=layout();
+window.addEventListener('resize',()=>{L=layout(); draw()});
+// ===== Piece logic =====
+function rotateTxt(g){
+  const N=g.length, out=Array.from({length:N},()=>Array(N).fill('.'));
+  for(let y=0;y<N;y++)for(let x=0;x<N;x++) if(g[y][x]==='X') out[x][N-1-y]='X';
+  return out.map(r=>r.join(''));
+}
+function shapeRotations(key){
+  const base=SHAPES[key][0];
+  const r1=rotateTxt(base), r2=rotateTxt(r1), r3=rotateTxt(r2);
+  return [base,r1,r2,r3];
+}
+function newBag(){return ORDER.slice().sort(()=>Math.random()-0.5)}
+function refillQueue(){while(state.queue.length<7) state.queue.push(...newBag())}
+function spawn(){
+  refillQueue();
+  const type=state.queue.shift();
+  const rots=shapeRotations(type);
+  const piece={type, rot:0, x:3, y:-2, grid:rots[0]};
+  if(collide(piece,0,0)){
+    state.playing=false; state.over=true; document.getElementById('state').textContent="Game Over";
+  }else{ state.piece=piece; state.holdUsed=false; }
+}
+function cells(p){
+  const out=[];
+  for(let y=0;y<4;y++)for(let x=0;x<4;x++) if(p.grid[y][x]==='X') out.push({x:p.x+x,y:p.y+y});
+  return out;
+}
+function collide(p,dx,dy){
+  for(const c of cells(p)){
+    const nx=c.x+dx, ny=c.y+dy;
+    if(ny>=ROWS || nx<0 || nx>=COLS) return true;
+    if(ny>=0 && state.board[ny][nx]) return true;
+  }
+  return false;
+}
+function lock(){
+  for(const c of cells(state.piece)) if(c.y>=0) state.board[c.y][c.x]=state.piece.type;
+  clearLines(); spawn();
+}
+function rotate(dir){
+  const p=state.piece; if(!p) return;
+  const from=p.rot, to=(p.rot + (dir>0?1:3))%4; const type=p.type;
+  if(type==="O") return;
+  const rots=shapeRotations(type); const next=clone(p); next.rot=to; next.grid=rots[to];
+  const group=(type==="I")?KICKS.I:KICKS.JLSTZ; const key=`${from}>${to}`; const kicks=group[key]||[[0,0]];
+  for(const [kx,ky] of kicks){ if(!collide(next,kx,ky)){ p.rot=to; p.grid=next.grid; p.x+=kx; p.y+=ky; return; }}
+}
+function move(dx){const p=state.piece; if(!p) return; if(!collide(p,dx,0)) p.x+=dx}
+function softDrop(){ const p=state.piece; if(!p) return false; if(!collide(p,0,1)){ p.y++; state.score+=1; return true;} else{lock(); return false;} }
+function hardDrop(){ let d=0; while(softDrop()) d++; state.score+=d; }
+function clearLines(){
+  let cleared=0; for(let y=ROWS-1;y>=0;){ if(state.board[y].every(v=>v)){ state.board.splice(y,1); state.board.unshift(Array(COLS).fill(0)); cleared++; continue;} y--; }
+  if(cleared){ state.lines+=cleared; state.score+=SCORE_TABLE[cleared]*state.level; const nl=1+Math.floor(state.lines/10); if(nl!==state.level){ state.level=nl; state.dropMs=DROP_FOR_LEVEL(nl);} }
+}
+function ghostY(){ const p=state.piece; if(!p) return 0; let gy=p.y; while(!collide(p,0, gy-p.y+1)) gy++; return gy; }
+function hold(){ if(state.holdUsed||!state.piece) return; const cur=state.piece.type; if(state.hold==null){ state.hold=cur; spawn(); } else{ const tmp=state.hold; state.hold=cur; const rots=shapeRotations(tmp); state.piece={type:tmp,rot:0,x:3,y:-2,grid:rots[0]}; if(collide(state.piece,0,0)){ state.playing=false; state.over=true; document.getElementById('state').textContent="Game Over"; } } state.holdUsed=true; }
+// ===== Draw =====
+function drawCell(x,y,color,alpha=1){ const s=L.cell, px=x*s, py=y*s; ctx.globalAlpha=alpha; ctx.fillStyle=color; ctx.fillRect(px,py,s,s); ctx.globalAlpha=1; ctx.fillStyle="#ffffff22"; ctx.fillRect(px+1,py+1,s-2,s*0.35); ctx.strokeStyle="#00000033"; ctx.strokeRect(px+0.5,py+0.5,s-1,s-1); }
+function drawBoard(){
+  ctx.fillStyle=BG; ctx.fillRect(0,0,L.pw,L.ph);
+  ctx.strokeStyle=GRID; ctx.lineWidth=1; for(let x=1;x<COLS;x++){ctx.beginPath();ctx.moveTo(x*L.cell,0);ctx.lineTo(x*L.cell,L.ph);ctx.stroke()} for(let y=1;y<ROWS;y++){ctx.beginPath();ctx.moveTo(0,y*L.cell);ctx.lineTo(L.pw,y*L.cell);ctx.stroke()}
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){ const t=state.board[y][x]; if(t) drawCell(x,y,COLORS[t]); }
+  if(state.piece){ const gy=ghostY(); for(const c of cells(state.piece)) if(c.y>=0) drawCell(c.x, gy-(state.piece.y-c.y), GHOST); for(const c of cells(state.piece)) if(c.y>=0) drawCell(c.x,c.y,COLORS[state.piece.type]); }
+}
+function drawPanel(){ const s=L.cell, left=L.pw+8, top=8; ctx.fillStyle="#0c0e1a"; ctx.fillRect(L.pw,0,L.sideW,L.ph); ctx.fillStyle="#ebefff"; ctx.font=`${Math.max(12,Math.floor(s*0.6))}px system-ui,Segoe UI`; ctx.fillText("NEXT", left, top+14); drawMiniQueue(left, top+20, s); ctx.fillText("HOLD", left, top+120); if(state.hold) drawMiniTetromino(state.hold, left, top+130, s); }
+function drawMiniTetromino(type,x,y,s){ const grid=shapeRotations(type)[0], color=COLORS[type]; const cells=[]; for(let r=0;r<4;r++)for(let c=0;c<4;c++) if(grid[r][c]==='X') cells.push({x:c,y:r}); const minX=Math.min(...cells.map(c=>c.x)), maxX=Math.max(...cells.map(c=>c.x)); const minY=Math.min(...cells.map(c=>c.y)), maxY=Math.max(...cells.map(c=>c.y)); const cw=maxX-minX+1, ch=maxY-minY+1; const scale=Math.min((s*4-8)/cw,(s*4-8)/ch); const ox=x + (s*4 - cw*scale)/2, oy=y + (s*4 - ch*scale)/2; ctx.save(); for(const c of cells){ const px=ox+(c.x-minX)*scale, py=oy+(c.y-minY)*scale; ctx.fillStyle=color; ctx.fillRect(px,py,scale,scale); ctx.fillStyle="#ffffff22"; ctx.fillRect(px+1,py+1,scale-2,scale*0.35); ctx.strokeStyle="#00000033"; ctx.strokeRect(px+0.5,py+0.5,scale-1,scale-1);} ctx.restore(); }
+function drawMiniQueue(x,y,s){ const preview=state.queue.slice(0,5); preview.forEach((t,i)=>drawMiniTetromino(t, x, y+i*(s*4+6), s)); }
+function draw(){ ctx.clearRect(0,0,canvas.width,canvas.height); drawBoard(); drawPanel(); document.getElementById('score').textContent=`Score ${state.score}`; document.getElementById('level').textContent=`Level ${state.level}`; document.getElementById('lines').textContent=`Lines ${state.lines}`; document.getElementById('state').textContent = state.over? "Game Over" : (state.playing? "Playing":"Paused"); }
+// ===== Game Loop =====
+function loop(ts){ if(!state.last) state.last=ts; const dt=ts-state.last; state.last=ts; if(state.playing && !state.over){ state.acc+=dt; while(state.acc>=state.dropMs){ if(state.piece){ if(!collide(state.piece,0,1)) state.piece.y++; else lock(); } state.acc-=state.dropMs; } } draw(); requestAnimationFrame(loop); }
+// ===== Controls =====
+const down=new Set();
+window.addEventListener('keydown',e=>{ if(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key)) e.preventDefault(); if(down.has(e.code)) return; down.add(e.code); if(state.over && e.key.toLowerCase()==='r'){ restart(); return; } if(e.key.toLowerCase()==='p'){ state.playing=!state.playing; return; } if(!state.playing||state.over) return; switch(e.key){ case "ArrowLeft": move(-1); break; case "ArrowRight": move(1); break; case "ArrowDown": softDrop(); break; case "ArrowUp": case "x": case "X": rotate(+1); break; case "z": case "Z": rotate(-1); break; case " ": hardDrop(); break; case "c": case "C": case "Shift": hold(); break; }});
+window.addEventListener('keyup',e=>down.delete(e.code));
+// ===== Restart =====
+function restart(){ state.board=makeMatrix(COLS,ROWS,0); state.queue=[]; state.hold=null; state.holdUsed=false; state.score=0; state.lines=0; state.level=1; state.dropMs=DROP_FOR_LEVEL(1); state.acc=0; state.last=0; state.playing=true; state.over=false; spawn(); }
+// ===== Init =====
+L=layout(); refillQueue(); spawn(); requestAnimationFrame(loop);
+</script>
+</body>
+</html>
